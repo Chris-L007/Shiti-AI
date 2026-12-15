@@ -19,7 +19,7 @@ export function keptEditor(k,id,capture=false){
     <input type="file" id="kept-files" accept="image/png,image/jpeg,image/webp" multiple hidden>
     <textarea rows="2" id="kept-text" spellcheck="false" maxlength="20000" placeholder="在这里粘贴截图或文字，写下你一定要保留的内容…" aria-describedby="kept-note">${esc(k.text)}</textarea>
     <div class="kept-grid">${pictures(k,id,true)}</div>
-    <small id="kept-note">随题原样保存，图片不发送给 AI。</small>
+    <small id="kept-note">这里的文字和图片随题保留。放在这里的图片不参与识别。</small>
     ${capture?`<label class="inline" id="focus-label" ${k.text.trim()?'':'hidden'}><input type="checkbox" id="kept-focus" ${k.useKept?'checked':''}>也让 DeepSeek 参考这段文字</label>`:''}
     <small id="kept-message" role="status"></small>
   </fieldset>`
@@ -34,14 +34,14 @@ export function keptPanel(i){
     <div class="kept-grid">${pictures(k,i.id,false)}</div>
   </aside>`
 }
-function readImage(file){
+export function readImage(file,asImage=false){
   return new Promise((resolve,reject)=>{
     const reader=new FileReader()
     reader.onerror=()=>reject(new Error('图片读取失败，请重新选择。'))
     reader.onload=async()=>{
       const image=new Image()
       image.src=reader.result
-      try{await image.decode();resolve(reader.result)}
+      try{await image.decode();resolve(asImage?image:reader.result)}
       catch{reject(new Error('这张图片无法显示，请改用 PNG、JPG 或 WebP。'))}
     }
     reader.readAsDataURL(file)
@@ -78,6 +78,15 @@ export function bindKept(k,id){
     catch(e){message(e.message,true)}
     finally{delete box.dataset.loading}
   }
+  function addPictures(urls){
+    const picturesToKeep=[...new Set([...k.images,...urls])]
+    const total=picturesToKeep.filter(s=>s.startsWith('data:')).reduce((n,s)=>n+Math.floor(s.split(',')[1].replace(/=+$/,'').length*3/4),0)
+    if(picturesToKeep.length>8||total>16*1024*1024)throw Error('必留图片数量或大小超限。'+limits)
+    k.images=picturesToKeep
+    grid.innerHTML=pictures(k,id,true)
+    message()
+    refresh()
+  }
   async function addFiles(files){
     if(!files.length)return
     if(files.some(f=>!types.includes(f.type)))throw Error('请用 PNG、JPG 或 WebP 图片。')
@@ -85,8 +94,7 @@ export function bindKept(k,id){
     if(k.images.length+files.length>8||files.some(f=>f.size>8*1024*1024)||files.reduce((n,f)=>n+f.size,previous)>16*1024*1024)throw Error(limits)
     const values=[]
     for(const file of files)values.push(await readImage(file))
-    k.images=[...new Set([...k.images,...values])]
-    grid.innerHTML=pictures(k,id,true)
+    addPictures(values)
   }
   picker.onchange=()=>{
     const files=Array.from(picker.files)
@@ -114,13 +122,6 @@ export function bindKept(k,id){
     }
   }
   box.onpaste=pasted
-  const main=document.querySelector('#input')
-  if(main)main.onpaste=e=>{
-    if(e.clipboardData?.files.length&&!e.clipboardData.getData('text/plain')){
-      pasted(e)
-      area.focus()
-    }
-  }
   box.ondragover=e=>e.preventDefault()
   box.ondrop=e=>{
     if(!e.dataTransfer?.files.length)return
@@ -148,12 +149,13 @@ export function bindKept(k,id){
     await addFiles(files)
     if(text)area.value=k.text=value
   })
+  return addPictures
 }
 
 export function showPicture(img){
   const modal=document.querySelector('#modal')
   modal.classList.add('picture-modal')
-  modal.innerHTML=`<div class="between"><h3 id="modal-title">必留图片</h3><button type="button" class="quiet" aria-label="关闭图片">${ic('close')}</button></div>
+  modal.innerHTML=`<div class="between"><h3 id="modal-title">${img.closest('#recognition')?'题图预览':'必留图片'}</h3><button type="button" class="quiet" aria-label="关闭图片">${ic('close')}</button></div>
     <div class="picture-full"><img src="${esc(img.src)}" alt="必留图片，点击切换原始大小"></div>`
   modal.onclick=e=>{
     if(e.target.tagName==='IMG')e.target.classList.toggle('original-size')

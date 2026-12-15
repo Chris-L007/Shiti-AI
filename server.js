@@ -2,8 +2,9 @@ import express from 'express'
 import { initAccess,installAccess,requireSession,equal,mac } from './access.js'
 import { fileURLToPath } from 'node:url'
 import { Problem,check,load,change,init,settings,setConfig,backups,restore,collectionDate,validDate,prepareKept,keepOn,imagePath } from './store.js'
-import { publicConfig,keyFor,ask,extract,manualDraft,models,multiple,multiMsg } from './deepseek.js'
+import { publicConfig,keyFor,ask,recognizeImages,extract,manualDraft,models,multiple,multiMsg } from './deepseek.js'
 import { permitted } from './tailnet.js'
+import {profileOf,learningContext,cleanFigure,causes,verifiedChecks,focusLines} from './public/learning.js'
 import { names,groups,fields,conflicts,same,piece,metadata,verifyHints,verifiedAI,cleanList,string,list,has } from './public/core.js'
 
 const app=express()
@@ -25,7 +26,7 @@ app.use(async(req,res,next)=>{
 })
 const normalBody=express.json({limit:'4mb'}),withImages=express.json({limit:'26mb'})
 app.use('/api',(req,res,next)=>{
-  if(['POST','PUT'].includes(req.method)&&/^\/(?:organize|items(?:\/\d+)?)$/.test(req.path)){
+  if(['POST','PUT'].includes(req.method)&&/^\/(?:recognize|organize|items(?:\/\d+)?)$/.test(req.path)){
     requireSession(req)
     return withImages(req,res,next)
   }
@@ -71,6 +72,15 @@ app.put('/api/config',(req,res)=>{
   setConfig(cfg)
   res.json(publicConfig(cfg))
 })
+app.put('/api/profile',(req,res)=>{
+  const cfg=settings(),profile=profileOf(req.body.profile)
+  check(same(profile,req.body.profile),'请检查偏好设置的格式和长度。')
+  const values=[profile.note,...profile.subjects.flatMap(s=>[s.subject,s.note])]
+  check(![cfg.AUTH_TOKEN,keyFor(cfg),cfg.DEEPSEEK_API_KEY].some(k=>k&&values.some(v=>v.includes(k))),
+    '学习偏好不能包含口令或密钥。')
+  setConfig({...cfg,profile})
+  res.json({profile})
+})
 
 // One response stream carries the optional retry notification and one final result.
 const withModel=fn=>async (req,res)=>{
@@ -83,6 +93,18 @@ app.post('/api/test',withModel(async(req,inform)=>{
   await ask('test',settings(),'',{},inform)
   return {ok:true}
 }))
+let recognizing=false
+app.post('/api/recognize',async(req,res)=>{
+  check(!recognizing,'有图片正在识别，请稍后再试。',429)
+  const abort=new AbortController()
+  res.once('close',()=>{if(!res.writableEnded)abort.abort()})
+  recognizing=true
+  try{
+    const result=await recognizeImages(settings(),req.body.images,abort.signal)
+    requireSession(req)
+    if(!res.destroyed)res.json(result)
+  }finally{recognizing=false}
+})
 function previousItem(text,items){
   const normalized=s=>s.replace(/\r\n?/g,'\n').trim()
   const wanted=normalized(text)
@@ -91,6 +113,7 @@ function previousItem(text,items){
 let restoreEpoch=0
 const pendingRequests=new Map()
 async function askOnce(kind,cfg,text,tags,inform,focus){
+  tags={...tags,preferences:learningContext(cfg.profile,cfg.profile?.memory?load().items:[],kind==='split'||kind==='thought'?'':tags.subject)}
   const key=mac(kind,[restoreEpoch,text,tags,cfg.model,cfg.aiEnabled,keyFor(cfg),focus])
   let job=pendingRequests.get(key)
   if(!job){
@@ -126,6 +149,9 @@ app.post('/api/organize',withModel(async(req,inform)=>{
   const result=await askOnce('split',cfg,text,tags,inform,focus)
   verifyAfterModel(req,epoch)
   const draft=extract(text,result,tags,cfg.aiEnabled&&settings().aiEnabled)
+  const figure=cfg.profile?.figures===false?null:cleanFigure(result.figure)
+  if(figure)draft.figure=figure
+  if(focus)draft.checks=verifiedChecks(draft,focus,result.checks)
   if(automatic&&!draft.pending.length&&fields.some(k=>draft[k])){
     // A second device may have submitted the same original during the API request.
     return insertItem(draft,{...draft,enabled:false},true,prepared)
@@ -152,6 +178,7 @@ function build(body,base,tags,creating) {
   item.ai_thought=changed('solution')||changed('thought')?null:verifiedAI(item,tags,base.ai_thought,settings().aiEnabled)
   if(base.ai_explanation&&item.question&&!item.solution&&!changed('question')&&!changed('solution'))
     item.ai_explanation=base.ai_explanation
+  if(base.figure&&!changed('question')&&!changed('solution'))item.figure=base.figure
   for(const k of groups) tags[k]=cleanList([...tags[k],...[item[k]].flat()])
   return item
 }
@@ -176,8 +203,18 @@ app.put('/api/points',(req,res)=>{
 })
 function reuseItem(previous,prepared){
   const added=!!(prepared?.text.trim()||prepared?.images.length)
-  if(added)change(d=>keepOn(itemOf(d,previous.id),prepared,true))
+  if(added)change(d=>{
+    const item=itemOf(d,previous.id)
+    keepOn(item,prepared,true)
+    if(item.kept?.text!==previous.kept?.text)delete item.checks
+  })
   return {id:previous.id,duplicate:true,added}
+}
+function refreshChecks(item,checks){
+  const text=item.kept?.text
+  if(text&&checks?.length&&same(focusLines(text),checks.map(c=>c.request)))
+    item.checks=verifiedChecks(item,text,checks)
+  else delete item.checks
 }
 function insertItem(draft,body,automatic=false,prepared=null){
   const previous=previousItem(draft.original_text,load().items)
@@ -186,6 +223,7 @@ function insertItem(draft,body,automatic=false,prepared=null){
   return change(d=>{
     const i=build(body,draft,d.tags,true)
     keepOn(i,automatic?prepared:prepareKept(body.kept))
+    refreshChecks(i,draft.checks)
     i.collectedOn=collectionDate()
     i.id=d.nextId++
     d.items.unshift(i)
@@ -211,8 +249,11 @@ app.put('/api/items/:id',(req,res)=>{
       updated.collectedOn=req.body.collectedOn
     }
     if(!updated.ai_explanation)delete old.ai_explanation
+    if(!updated.figure)delete old.figure
+    if(!same(old.ranges.question,updated.ranges.question))delete old.mistake
     keepOn(old,prepareKept(req.body.kept,old.kept))
     Object.assign(old,updated)
+    refreshChecks(old,old.checks)
     updatePoints(d,old.points,before)
   })
   res.json({ok:true})
@@ -227,6 +268,45 @@ app.delete('/api/items/:id',(req,res)=>{
   })
   res.json({ok:true})
 })
+// A follow-up uses only this problem and the turns in the current dialog.
+app.post('/api/items/:id/assist',withModel(async(req,inform)=>{
+  const i=itemOf(load(),req.params.id),epoch=restoreEpoch
+  ensureVersion(i,req.body)
+  const {mode}=req.body
+  const query=string(req.body.query).trim(),selection=string(req.body.selection).trim()
+  check(['figure','diagnose','ask'].includes(mode)&&i.question.trim(),'请先确认题目原文。')
+  check((query||mode==='figure')&&query.length<=2500&&selection.length<=3000,'请简要写下问题或自己的解法，选区最多 3000 字。')
+  const turns=list(req.body.turns).slice(-3).map(t=>({question:string(t?.question).slice(0,2500),answer:string(t?.answer).slice(0,4000)}))
+  const context={mode,query,selection,turns,subject:i.subject,points:i.points,
+    solution:(i.solution||i.ai_explanation||'').slice(0,20000),thought:i.thought||i.ai_thought?.summary||''}
+  const result=await askOnce('assist',settings(),i.question,context,inform)
+  verifyAfterModel(req,epoch)
+  ensureVersion(itemOf(load(),i.id),req.body)
+  if(result.figure)result.seal=mac('figure',[version(i),result.figure])
+  return result
+}))
+app.put('/api/items/:id/learning',(req,res)=>{
+  change(d=>{
+    const i=itemOf(d,req.params.id),b=req.body
+    ensureVersion(i,b)
+    if(has(b,'mistake')){
+      if(b.mistake===null)delete i.mistake
+      else {
+        const {kind,note}=b.mistake||{}
+        check(causes.includes(kind)&&typeof note==='string'&&note.length<=2500,'请选择错因，备注最多 2500 字。')
+        i.mistake={kind,note:note.trim()}
+      }
+    }else if(b.figure===null)delete i.figure
+    else{
+      const figure=cleanFigure(b.figure)
+      check(figure&&equal(b.seal,mac('figure',[version(i),figure])),'请重新生成本题配图。')
+      i.figure=figure
+    }
+    refreshChecks(i,i.checks)
+  })
+  res.json({ok:true})
+})
+
 // Practice never writes to the notebook or changes point mastery.
 app.post('/api/items/:id/practice',withModel(async(req,inform)=>{
   const i=itemOf(load(),req.params.id),epoch=restoreEpoch
@@ -253,6 +333,7 @@ app.post('/api/items/:id/thought',withModel(async(req,inform)=>{
     const ai=verifiedAI(item,current.tags,answer.ai_thought,settings().aiEnabled)
     check(ai?.summary,'没有得到可显示的大致思路，请检查开关或稍后重试。')
     item.ai_thought=ai
+      refreshChecks(item,item.checks)
   })
   return {ok:true}
 }))

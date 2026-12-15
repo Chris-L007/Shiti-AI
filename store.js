@@ -3,6 +3,7 @@ import path from 'node:path'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { groups, fields, emptyTags, cleanList, same, conflicts, piece, verifyHints, verifiedAI } from './public/core.js'
+import {cleanFigure,causes} from './public/learning.js'
 
 export class Problem extends Error {
   constructor(message,status=400) { super(message); this.status=status }
@@ -97,11 +98,15 @@ export function validate(d) {
   if(Object.hasOwn(d,'learnedPoints'))ensure(validList(d.learnedPoints)&&d.learnedPoints.every(p=>d.tags.points.includes(p)))
   const seen=new Set()
   for (const i of d.items) {
-    ensure(only(i,['id','collectedOn','kept','original_text',...fields,...groups,'undecided','split_verified','ranges','ai_thought','ai_explanation','steps_visual','formulas'])
+    ensure(only(i,['id','collectedOn','kept','original_text',...fields,...groups,'undecided','split_verified','ranges','ai_thought','ai_explanation','steps_visual','formulas','mistake','figure','checks'])
       && (!Object.hasOwn(i,'kept')||validKept(i.kept))
       && (!Object.hasOwn(i,'collectedOn')||validDate(i.collectedOn))
       && Number.isSafeInteger(i.id) && i.id>0 && i.id<d.nextId && !seen.has(i.id))
     seen.add(i.id)
+    if(Object.hasOwn(i,'figure'))ensure(i.figure&&same(i.figure,cleanFigure(i.figure)))
+    if(Object.hasOwn(i,'mistake'))ensure(only(i.mistake,['kind','note'])&&causes.includes(i.mistake.kind)&&typeof i.mistake.note==='string'&&i.mistake.note.length<=2500)
+    if(Object.hasOwn(i,'checks'))ensure(Array.isArray(i.checks)&&i.checks.length<=24&&i.checks.every(c=>
+      only(c,['request','quote'])&&strings(c,['request','quote'])&&c.request.length<=20000&&c.quote.length<=300))
     ensure(strings(i,['original_text',...fields,'chapter','subject'])&&i.original_text.trim()&&i.split_verified===true
       && typeof i.undecided==='boolean' && validList(i.points) && validList(i.methods))
     ensure(groups.every(k=>[i[k]].flat().every(t=>!t||d.tags[k].includes(t))))

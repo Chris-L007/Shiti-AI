@@ -4,19 +4,26 @@ import {classification,readMeta,formulaEdit,readFormulas,pick} from './editor.js
 import {emptyKept,hasKept,keptEditor,keptPanel,bindKept,showPicture} from './kept.js'
 import {openPractice,prunePractice} from './practice.js'
 import {pointMap,showMapPoint} from './point-map.js'
+import {openRecognition,readClipboard} from './recognize.js'
+import {diagram,exampleMatrix} from './diagram.js'
+import {tutor,selectedPassage,profilePanel,readProfile,recordPanel,connections,checksPanel} from './tutor.js'
+import {exportPDF} from './export.js'
 
 const $=q=>document.querySelector(q), main=$('#main'),topbar=$('#top')
 let db={items:[],tags:emptyTags(),config:{}},page='collect',input='',pack=null,draft=null,editing=null
 let focusId=0,back='library',mode='methods',selected='',q='',busy='',problem='',retry='',timer
 let studyPart='thought',backupList=[],tagKind='methods',openGroup=null,inputFault=''
 let pointMode='map',pointQuery='',openPoint='',fullMap=false,pointScroll=0
-let subject=''
+let subject='',cause='',selectedText=''
 let saveAfterOrganize=true
 let kept=emptyKept()
+let addPictures
 const editorNotes=()=>editing?.kept||kept
 // Carry over only the save preference. Pasting never starts a request.
 try{saveAfterOrganize=(localStorage.getItem('saveAfterOrganize')??localStorage.getItem('autoPaste'))!=='off'}catch{}
 const pages={collect:'收题',library:'题库',points:'知识点',formulas:'公式本',settings:'设置'}
+const upgradeNote='电脑仍在运行旧版拾题。请先保存手头的内容，重新启动拾题并刷新页面，再使用图片识别、追问和学习偏好。'
+const oldServer=()=>!db.config.profile
 const onHost=['127.0.0.1','localhost','[::1]'].includes(location.hostname)
 const active=()=>editing||(page==='collect'?draft:null)
 const current=()=>active()||db.items.find(x=>x.id===focusId)
@@ -49,12 +56,12 @@ function status(message) {
   for(const b of main.querySelectorAll('[data-model]')) b.disabled=!!busy
 }
 const progress=()=>`<span id="progress" class="muted" role="status">${esc(busy)}</span>`
-async function api(path,body,method){
-  const r=await fetch('/api/'+path,{method:method||(body?'POST':'GET'),headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined})
+async function api(path,body,method,signal){
+  const r=await fetch('/api/'+path,{method:method||(body?'POST':'GET'),headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined,signal})
   if(r.status===401&&(path!=='access'||method)){gate();throw Error('请重新输入访问口令。')}
   if(!r.ok){
     const detail=await r.json().catch(()=>({}))
-    if(r.status===404&&path.endsWith('/practice')&&detail.error==='接口不存在。')
+    if(r.status===404&&(path.endsWith('/practice')||path==='recognize')&&detail.error==='接口不存在。')
       throw Error('电脑上的错题本后台仍是旧版。请重新启动错题本后再试。')
     const fault=new Error(detail.error||'未能完成操作，请检查连接后重试。')
     if(r.status===409&&path==='items')fault.duplicateOf=detail.duplicateOf
@@ -86,6 +93,7 @@ async function model(action,path,body,title) {
   finally{status('')}
 }
 function gate(){
+  document.querySelector('#recognition[open]')?.close()
   prunePractice([])
   topbar.hidden=true
   document.body.classList.add('locked')
@@ -120,11 +128,11 @@ async function init(){
 
 const features=[['file','题目','保留题干与已知条件'],['bulb','大致思路','优先展示原文中的思路'],['steps','完整解答','连续阅读，保留原文和公式'],['formulas','所用公式','整理条件与符号含义'],['points','知识点','保存后自动汇入清单']]
 function capture(){
-  return intro('收题','贴好题目和补充内容，再点「开始整理」。')+
+  return intro('收题','AI 帮你整理，留什么由你定。补好必留内容，再点「开始整理」。')+
    `<div class="capture"><section class="panel paper">
-     <div class="between"><h2>${ic('file')}题解原文</h2><div class="row">${btn('clear','清空','','quiet small',input?'':'hidden')}${btn('paste','粘贴','clipboard','outline small')}</div></div>
-     <textarea id="input" spellcheck="false" maxlength="100000" aria-label="题解原文" placeholder="在这里粘贴一道题，或包含解答的聊天内容…">${esc(input)}</textarea>
-     <div class="word-count" id="words">${input.length} 字</div>
+     <div class="between input-head"><h2>${ic('file')}题解原文</h2><div class="row">${btn('paste','粘贴','clipboard','outline small')}${btn('recognize','图片识别','image','outline scan-trigger small','aria-haspopup="dialog"')}</div></div>
+     <textarea id="input" spellcheck="false" maxlength="100000" aria-label="题解原文" placeholder="粘贴一道题或一段题解，也可以把题目截图粘贴或拖到这里…">${esc(input)}</textarea>
+     <div class="input-count row">${btn('clear','清空','','quiet small',input?'':'hidden')}<span class="word-count" id="words">${input.length} 字</span></div>
      ${keptEditor(kept,0,true)}
      <small id="kept-hint" hidden>相同原文的必留内容会追加到已有题目。</small>
      <div class="between paper-foot">
@@ -132,7 +140,7 @@ function capture(){
        ${btn('organize','开始整理','sparkle','primary','data-model')}
      </div>
      ${progress()}${feedback()}
-     <div class="privacy">${ic('shield')}<span>粘贴后不会自动发送。点「开始整理」才会调用 DeepSeek。取消自动保存可先核对结果。</span></div>
+     <div class="privacy">${ic('shield')}<span>粘贴不会自动发送。识别题图和整理文字分别调用 DeepSeek。取消自动保存可先核对整理结果。</span></div>
    </section>
    <aside class="panel outline-card"><div class="art"><img src="/books.svg" alt=""></div>
      <h2>整理后会得到</h2>
@@ -166,18 +174,22 @@ function subjectBar(){
   return `<div class="subjects" role="group" aria-label="按科目筛选">${[['',isPoints?allPoints.size:db.items.length],...counts].map(([name,count])=>
     btn('subject',esc(name||'全部')+' <span>'+count+'</span>','','subject'+(name===subject?' active':''),`data-subject="${esc(name)}" aria-pressed="${name===subject}"`)).join('')}</div>`
 }
+function filtered(){
+  return bySubject().filter(i=>(!cause||i.mistake?.kind===cause)&&(!selected||[i[mode]].flat().includes(selected))&&[i.original_text,i.ai_explanation,i.kept?.text,i.mistake?.kind,i.mistake?.note,i.subject,i.chapter,i.collectedOn,...i.methods,...i.points].join(' ').toLowerCase().includes(q.trim().toLowerCase()))
+}
 function results(){
-  const items=bySubject().filter(i=>(!selected||[i[mode]].flat().includes(selected))&&[i.original_text,i.ai_explanation,i.kept?.text,i.subject,i.chapter,i.collectedOn,...i.methods,...i.points].join(' ').toLowerCase().includes(q.trim().toLowerCase()))
+  const items=filtered()
   if(subject&&!bySubject().length)return empty('还没有收录'+esc(subject)+'的题目',newBtn())
   return items.length?`<div class="library-list">${items.map(libraryEntry).join('')}</div>`:empty(db.items.length?'没有找到匹配的题目':'题库还是空的',db.items.length?btn('reset','清除筛选','','outline'):newBtn())
 }
 function library(){
   const bar=subjectBar()
   const labels=cleanList(bySubject().flatMap(i=>i[mode]))
-  return intro('题库',`已收录 ${db.items.length} 道题`,newBtn())+bar+
+  if(cause&&!bySubject().some(i=>i.mistake?.kind===cause))cause=''
+  return intro('题库',`已收录 ${db.items.length} 道题`,newBtn())+bar+recordPanel(bySubject(),cause)+
   `<section class="panel filters"><div class="between"><div class="tabs">${['methods','chapter'].map(k=>btn('mode','按'+names[k],'',k===mode?'active':'',`data-k="${k}"`)).join('')}</div>
    <label class="search">${ic('search')}<input id="search" placeholder="搜索题目、标签或日期" aria-label="搜索题库" value="${esc(q)}"></label></div>
-    <div class="chips">${['',...labels].map(t=>btn('filter',esc(t)||'全部','','chip '+(t===selected?'active':''),`data-val="${esc(t)}"`)).join('')}</div></section><div id="results">${results()}</div>`
+    <div class="chips">${['',...labels].map(t=>btn('filter',esc(t)||'全部','','chip '+(t===selected?'active':''),`data-val="${esc(t)}"`)).join('')}${btn('printList','导出 PDF','file','link export-list')}</div></section><div id="results">${results()}</div>`
 }
 function pointGroups(){
   const groups=new Map(),done=new Set(db.learnedPoints)
@@ -279,25 +291,35 @@ function review(){
     ${intro(editing?'编辑题目':'核对并保存','摘录只能从原文重新选择。分类和公式可以直接修改。')}
     ${i.pending.length?'<div class="warning">这一段没能自动切分，请自己划一下。待确认的部分有 '+i.pending.map(k=>names[k]).join('、')+'。</div>':''}
     ${source(i)}
-    <div class="panel detail">${keptEditor(editorNotes(),i.id)}${reviewSections(i)}${classification(i,db.tags)}</div>
+    <div class="panel detail">${keptEditor(editorNotes(),i.id)}${diagram(i.figure)}${reviewSections(i)}${classification(i,db.tags)}</div>
     ${feedback()}
     <div class="bottom between"><span>${i.pending.length?'请先确认原文片段':'保存不会再次调用模型'}</span>${btn('save',editing?'保存修改':'保存到题库','save','primary',i.pending.length?'disabled':'')}</div></div>`
 }
 function detail(){
   const i=current()
   if(!i)return library()
+  const figure=i.figure||(db.config.profile?.figures!==false&&exampleMatrix(i))
   return `<div class="reading"><div class="between detail-nav">${btn('back','返回'+pages[back],'back','quiet')}<div class="row">
-    ${btn('edit','编辑','edit','outline small')}${btn('delete','删除','bin','link danger')}</div></div>
+    ${btn('printOne','导出 PDF','file','link small')}${btn('edit','编辑','edit','outline small')}${btn('delete','删除','bin','link danger')}</div></div>
    <article class="panel detail study"><div class="question-block">${tags(i)}
    <div class="between question-heading"><h3>题目</h3>
      ${i.question.trim()?btn('practice','举一反三','sparkle','practice-btn','aria-haspopup="dialog" title="点此用 DeepSeek 生成同类题，已有练习可直接查看"'):''}
    </div><div class="prose reading-text">${reading(i.question)||'缺少题目'}</div></div>
-   ${studySections(i)}${keptPanel(i)}<div id="study-content">${studyContent(i)}</div>${progress()}${feedback()}</article>${source(i)}</div>`
+   ${studySections(i)}<div class="study-tools row">
+     ${btn('ask','追问','sparkle','small link','aria-haspopup="dialog"')}
+     ${btn('figure',figure?'查看配图':'辅助配图','image','small link')}
+     ${btn('diagnose',i.mistake?'我的错因':'分析错因','edit','small link')}
+   </div>
+   ${keptPanel(i)}${checksPanel(i)}<div id="study-content">${studyContent(i)}</div>
+   <div id="study-figure" ${['thought','solution'].includes(studyPart)?'':'hidden'}>${diagram(figure,!i.figure)}
+     ${figure?btn('draw',i.figure?'更换或移除配图':'用 AI 生成其他配图','','link small'):''}</div>
+   ${progress()}${feedback()}</article>${connections(i,db.items)}${source(i)}</div>`
 }
 function settings(){
   const c=db.config
   return intro('设置','管理整理方式、分类标签和本机题库。')+
     `${db.damaged?`<div class="warning">${esc(db.damaged)}</div>`:''}<div class="settings-grid">
+     <div class="stack">${profilePanel(c,db.items)}
      <section class="panel set-card form-stack"><h2>${ic('sparkle')}DeepSeek</h2>
      <div><p class="fine">${c.masked?'API key 来源为'+c.source+'　'+esc(c.masked):'还没配 key，仍可浏览已保存的题目。'}</p>
       <details class="access-edit" id="key-edit" ${c.masked?'':'open'}>
@@ -308,7 +330,7 @@ function settings(){
      <div class="between"><label for="ai">AI 思路视图</label><input id="ai" type="checkbox" role="switch" ${c.aiEnabled?'checked':''}></div>
      <small>仅在有解答且缺少原文思路时生成。关闭并保存会清除题库中的 AI 思路。</small>
      <div class="row">${btn('config','保存设置','save','primary')}${btn('test','测试连接','','outline','data-model')}</div>
-     <small>测试使用当前已生效的配置。更改后请先保存。</small>${progress()}${feedback()}</section>
+     <small>测试使用当前已生效的配置。图片识别使用 DeepSeek Flash，更改后请先保存。</small>${progress()}${feedback()}</section></div>
      <div class="stack">
      <section class="panel set-card form-stack">
      <div class="between"><h2>${ic('shield')}访问口令</h2>${btn('forget','退出并忘记我','','link')}</div>
@@ -332,11 +354,20 @@ function settings(){
      </section></div></div>`
 }
 function render(start=false){
+  selectedText=''
   document.body.classList.toggle('full-map',fullMap&&page==='points'&&!focusId)
   topbar.innerHTML=heading()
-  document.title=pages[page]+' · 拾题'
+  document.title=pages[page]+' · 拾题 1.1'
   main.innerHTML=active()?review():focusId?detail():({collect:capture,library,points,formulas:book,settings})[page]()
-  bindKept(editorNotes(),editing?.id)
+  if(oldServer()&&!fullMap){
+    const note=document.createElement('div')
+    note.className='warning upgrade-note'
+    note.setAttribute('role','status')
+    note.textContent=upgradeNote
+    main.prepend(note)
+    if($('#profile'))$('#profile').hidden=true
+  }
+  addPictures=bindKept(editorNotes(),editing?.id)
   if(page==='collect'&&!draft){
     updateInput()
     if(inputFault)showProblem(inputFault,'organize')
@@ -354,6 +385,21 @@ function updateInput(){
   $('#input').value=input
   $('#words').textContent=input.length+' 字'
   $('[data-act="clear"]').hidden=!input
+}
+function scan(files=[]){
+  const field=$('#input')
+  if(!field||field.readOnly||busy||$('#recognition[open]'))return
+  if(oldServer())return showProblem(upgradeNote)
+  if($('#kept-editor')?.dataset.loading)return toast('正在读取必留图片，请稍等。')
+  openRecognition(files,api,(text,images)=>{
+    if(!field.isConnected)throw Error('收题页已变化，请重新打开图片识别。')
+    const next=input.trim()?input+'\n\n'+text:text
+    if(next.length>field.maxLength)throw Error('合并后超过 10 万字，请缩短识别文字。')
+    if(images.length)addPictures(images)
+    input=next;inputFault='';showProblem('');updateInput()
+    field.scrollTop=field.scrollHeight
+    toast('已填入原文。核对并补充后，再点「开始整理」。')
+  })
 }
 function sync(){
   if(active()){readMeta(active());readFormulas(active())}
@@ -375,14 +421,16 @@ async function act(el){
     case 'nav':
       if(editing&&!confirm('离开编辑页会放弃未保存的修改，确定离开？'))return
       page=el.dataset.page;editing=null;focusId=0;subject='';openGroup=null
-      if(page==='library') {q='';selected=''}
+      if(page==='library') {q='';selected='';cause=''}
       if(page==='points'){pointMode='map';fullMap=false;pointQuery='';openPoint=''}
       await reload()
       return render(true)
     case 'clear':input='';inputFault='';updateInput();$('#input').focus();return
+    case 'recognize':return scan()
     case 'paste':
       try{
-        const str=await navigator.clipboard.readText()
+        const {text:str,files}=await readClipboard()
+        if(files.length)return scan(files)
         if(!str)throw Error()
         if(str.length>100000)return showProblem('题解过长，请只粘贴一道题。')
         input=str;inputFault='';updateInput()
@@ -472,11 +520,46 @@ async function act(el){
       openItem(i.id||result.id);toast('题目已保存');return
     }
     case 'subject':
-      subject=el.dataset.subject;selected='';openGroup=null;openPoint='';pointQuery='';q=''
+      subject=el.dataset.subject;selected='';cause='';openGroup=null;openPoint='';pointQuery='';q=''
       return render()
+    case 'cause':cause=el.dataset.cause;render();$('.records').open=true;return
+    case 'similar':return openItem(Number(el.dataset.id))
+    case 'printOne':return exportPDF([i])
+    case 'printList':return filtered().length?exportPDF(filtered()):toast('当前筛选下没有可导出的题目。')
+    case 'preferences':{
+      const hint=$('#pref-hint')
+      try{
+        const {profile}=await api('profile',{profile:readProfile()},'PUT')
+        db.config.profile=profile
+        $('#profile').outerHTML=profilePanel(db.config,db.items)
+        $('#pref-hint').textContent='已保存，下一次整理和讲解时生效。'
+        toast('学习偏好已保存')
+      }catch(e){hint.className='error';hint.textContent=e.message}
+      return
+    }
+    case 'figure':
+    case 'draw':
+    case 'diagnose':
+    case 'ask':{
+      if(a==='figure'&&$('#study-figure .teaching-figure')){
+        $('#study-figure').hidden=false
+        $('#study-figure').scrollIntoView({block:'center'})
+        return
+      }
+      if(oldServer())return toast(upgradeNote)
+      const mode=a==='draw'?'figure':a
+      const selection=selectedText||selectedPassage()
+      selectedText=''
+      return tutor(i,mode,selection,api,async()=>{
+        await reload();render()
+        const figure=$('#study-figure')
+        if(mode!=='diagnose'&&figure){figure.hidden=false;figure.scrollIntoView({block:'center'})}
+        toast('已更新本题')
+      })
+    }
     case 'mode':mode=el.dataset.k;selected='';return render()
     case 'filter':selected=el.dataset.val;return render()
-    case 'reset':q='';selected='';subject='';return render()
+    case 'reset':q='';selected='';subject='';cause='';return render()
     case 'detail':
       if(page==='points')pointScroll=window.scrollY
       back=page;openItem(Number(el.dataset.id),el.dataset.key)
@@ -494,6 +577,7 @@ async function act(el){
         b.setAttribute('aria-pressed',String(b===el))
       }
       $('#study-content').innerHTML=studyContent(i)
+      $('#study-figure').hidden=!['thought','solution'].includes(studyPart)
       $('.study-tabs').scrollIntoView({block:'start'})
       return
     }
@@ -537,7 +621,7 @@ async function act(el){
     case 'forget':
       if((input||draft||hasKept(kept))&&!confirm('退出会丢失未保存的收题内容，确定退出？'))return
       await api('access',{},'DELETE')
-      kept=emptyKept()
+      input='';kept=emptyKept()
       return location.reload()
     case 'config':{
       const aiEnabled=$('#ai').checked
@@ -566,6 +650,9 @@ async function act(el){
   }
 }
 let acting=false
+main.addEventListener('pointerdown',e=>{
+  if(e.target.closest('[data-act="ask"]'))selectedText=selectedPassage()
+})
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape'&&document.body.classList.contains('full-map')&&!$('dialog[open]')&&!acting&&!$('#access')){
     fullMap=false;render(true)
@@ -594,12 +681,22 @@ main.addEventListener('submit',async e=>{
 })
 const sameNotes=i=>JSON.stringify(i.kept)===JSON.stringify(db.items.find(x=>x.id===i.id)?.kept||emptyKept())
 window.addEventListener('beforeunload',e=>{
-  if(hasKept(kept)||(editing&&!sameNotes(editing))||$('#kept-editor')?.dataset.loading){
+  if(input||hasKept(kept)||(editing&&!sameNotes(editing))||$('#kept-editor')?.dataset.loading||$('#recognition[open]')){
     e.preventDefault()
     e.returnValue=true
   }
 })
 document.addEventListener('click',async e=>{
+  const column=e.target.closest('[data-column]')
+  if(column){
+    const demo=column.closest('.column-demo')
+    for(const button of demo.querySelectorAll('button')){
+      button.classList.toggle('active',button===column)
+      button.setAttribute('aria-pressed',String(button===column))
+    }
+    demo.querySelectorAll('.column-eq').forEach((eq,n)=>eq.hidden=n!==Number(column.dataset.column))
+    return
+  }
   const picture=e.target.closest('.see-picture')
   if(picture&&!acting)return showPicture(picture.querySelector('img'))
   const el=e.target.closest('button[data-act]')
@@ -613,9 +710,21 @@ document.addEventListener('click',async e=>{
   try{await act(el)}catch(err){showProblem(err.message)}
   finally{acting=false}
 })
+main.addEventListener('dragover',e=>{
+  if(e.target.id==='input'&&e.dataTransfer.types.includes('Files'))e.preventDefault()
+})
+main.addEventListener('drop',e=>{
+  if(e.target.id!=='input'||!e.dataTransfer.files.length)return
+  e.preventDefault()
+  scan(Array.from(e.dataTransfer.files))
+})
 main.addEventListener('paste',e=>{
   if(e.target.id!=='input'||e.target.readOnly)return
   const field=e.target,pasted=e.clipboardData?.getData('text/plain')
+  if(e.clipboardData?.files.length&&!pasted){
+    e.preventDefault()
+    return scan(Array.from(e.clipboardData.files))
+  }
   if(pasted&&field.value.length-(field.selectionEnd-field.selectionStart)+pasted.length>100000){
     e.preventDefault()
     return showProblem('题解超过 10 万字，请只粘贴一道题。')

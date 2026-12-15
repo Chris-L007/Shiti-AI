@@ -1,11 +1,12 @@
 {
   "name": "shiti-ai",
   "license": "MIT",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test tests/learning.test.js"
   },
   "engines": {
     "node": ">=22.14"

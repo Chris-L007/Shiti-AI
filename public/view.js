@@ -28,7 +28,7 @@ const paths={
 export const ic=k=>`<svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="${paths[k]}"/></svg>`
 export const esc=x=>String(x??'').replace(/[&<>"'\r]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','\r':'&#13;'}[c]))
 export const btn=(act,text,icon='',cls='',attrs='')=>`<button type="button" data-act="${act}" class="${cls}" ${attrs}>${icon?ic(icon):''}${text}</button>`
-export const brand=`<div class="brand"><img alt="" src="/mark.svg" width="36" height="36">拾题<span>错题本</span></div>`
+export const brand=`<div class="brand"><img alt="" src="/mark.svg" width="36" height="36">拾题<span>错题本 1.1</span></div>`
 export const badge=(s,kind='')=>`<span class="badge ${kind}">${esc(s)}</span>`
 export const options=(arr,value)=>arr.map(s=>`<option ${s===value?'selected':''}>${esc(s)}</option>`).join('')
 export const tags=i=>'<div class="tags">'+[i.subject,i.chapter].filter(Boolean).map(t=>badge(t)).join('')+(i.undecided?badge('分类待定','amber'):'')+(i.kept?badge('含必留内容','blue'):'')+
